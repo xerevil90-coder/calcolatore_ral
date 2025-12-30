@@ -1,0 +1,1305 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Calcolatore RAL Percepita - Calcola il conguaglio IRPEF quando hai più CUD nello stesso anno. Basato sugli scaglioni IRPEF 2025." />
+    <title>Calcolatore RAL - Conguaglio IRPEF 2025</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💰</text></svg>">
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { 
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: linear-gradient(160deg, #0c1222 0%, #1a2744 40%, #0f1a2e 100%);
+            min-height: 100vh;
+            color: #e2e8f0;
+        }
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <script type="text/babel">
+const { useState, useMemo, useEffect, useCallback } = React;
+
+// ============================================
+// COSTANTI E CONFIGURAZIONE FISCALE 2025
+// ============================================
+
+const CONFIG_FISCALE_2025 = {
+  scaglioniIRPEF: [
+    { limite: 28000, aliquota: 0.23, descrizione: 'Primo scaglione' },
+    { limite: 50000, aliquota: 0.35, descrizione: 'Secondo scaglione' },
+    { limite: Infinity, aliquota: 0.43, descrizione: 'Terzo scaglione' }
+  ],
+  detrazioni: {
+    soglia1: 15000,
+    soglia2: 28000,
+    soglia3: 50000,
+    importoBase: 1955,
+    importoMedio: 1910,
+    coefficiente: 1190,
+    bonusFascia: { min: 25000, max: 35000, importo: 65 },
+    minimoIndeterminato: 690,
+    minimoDeterminato: 1380
+  },
+  bonusFiscale: [
+    { limite: 8500, percentuale: 0.071 },
+    { limite: 15000, percentuale: 0.053 },
+    { limite: 20000, percentuale: 0.048 },
+    { limite: 32000, importoFisso: 1000 },
+    { limite: 40000, decrescente: true }
+  ],
+  contributiINPS: {
+    aliquotaLavoratore: 0.0919,
+    massimoImponibile: 119650
+  },
+  addizionali: {
+    regionaleMedia: 0.0173,
+    comunaleMedia: 0.008
+  }
+};
+
+// ============================================
+// FUNZIONI DI CALCOLO
+// ============================================
+
+const calcolaContributiINPS = (ral) => {
+  const { aliquotaLavoratore, massimoImponibile } = CONFIG_FISCALE_2025.contributiINPS;
+  const imponibileContributivo = Math.min(ral, massimoImponibile);
+  return imponibileContributivo * aliquotaLavoratore;
+};
+
+const calcolaIRPEFLorda = (imponibile) => {
+  const { scaglioniIRPEF } = CONFIG_FISCALE_2025;
+  let irpef = 0;
+  let rimanente = imponibile;
+  let limitePrecedente = 0;
+  const dettaglioScaglioni = [];
+
+  for (const scaglione of scaglioniIRPEF) {
+    const baseScaglione = Math.min(rimanente, scaglione.limite - limitePrecedente);
+    if (baseScaglione <= 0) break;
+    
+    const impostaScaglione = baseScaglione * scaglione.aliquota;
+    irpef += impostaScaglione;
+    
+    dettaglioScaglioni.push({
+      da: limitePrecedente,
+      a: limitePrecedente + baseScaglione,
+      aliquota: scaglione.aliquota,
+      base: baseScaglione,
+      imposta: impostaScaglione
+    });
+    
+    rimanente -= baseScaglione;
+    limitePrecedente = scaglione.limite;
+  }
+
+  return { totale: irpef, dettaglio: dettaglioScaglioni };
+};
+
+const calcolaDetrazioneLavoroDipendente = (reddito, giorni = 365, tipoContratto = 'indeterminato') => {
+  const { detrazioni } = CONFIG_FISCALE_2025;
+  const rapportoGiorni = Math.min(giorni, 365) / 365;
+  let detrazione = 0;
+
+  if (reddito <= 0) return 0;
+
+  if (reddito <= detrazioni.soglia1) {
+    detrazione = detrazioni.importoBase;
+  } else if (reddito <= detrazioni.soglia2) {
+    detrazione = detrazioni.importoMedio + 
+      detrazioni.coefficiente * ((detrazioni.soglia2 - reddito) / (detrazioni.soglia2 - detrazioni.soglia1));
+  } else if (reddito <= detrazioni.soglia3) {
+    detrazione = detrazioni.importoMedio * ((detrazioni.soglia3 - reddito) / (detrazioni.soglia3 - detrazioni.soglia2));
+  } else {
+    detrazione = 0;
+  }
+
+  if (reddito > detrazioni.bonusFascia.min && reddito <= detrazioni.bonusFascia.max) {
+    detrazione += detrazioni.bonusFascia.importo;
+  }
+
+  detrazione = detrazione * rapportoGiorni;
+
+  const minimo = tipoContratto === 'determinato' ? detrazioni.minimoDeterminato : detrazioni.minimoIndeterminato;
+  if (reddito <= detrazioni.soglia1 && detrazione < minimo * rapportoGiorni) {
+    detrazione = minimo * rapportoGiorni;
+  }
+
+  return Math.max(0, detrazione);
+};
+
+const calcolaBonusFiscale2025 = (redditoLavoroDipendente) => {
+  const { bonusFiscale } = CONFIG_FISCALE_2025;
+  
+  if (redditoLavoroDipendente <= bonusFiscale[0].limite) {
+    return redditoLavoroDipendente * bonusFiscale[0].percentuale;
+  } else if (redditoLavoroDipendente <= bonusFiscale[1].limite) {
+    return redditoLavoroDipendente * bonusFiscale[1].percentuale;
+  } else if (redditoLavoroDipendente <= bonusFiscale[2].limite) {
+    return redditoLavoroDipendente * bonusFiscale[2].percentuale;
+  } else if (redditoLavoroDipendente <= bonusFiscale[3].limite) {
+    return bonusFiscale[3].importoFisso;
+  } else if (redditoLavoroDipendente <= bonusFiscale[4].limite) {
+    return 1000 * ((40000 - redditoLavoroDipendente) / 8000);
+  }
+  return 0;
+};
+
+const calcolaAddizionali = (imponibile, aliquotaRegionale, aliquotaComunale) => {
+  return {
+    regionale: imponibile * aliquotaRegionale,
+    comunale: imponibile * aliquotaComunale,
+    totale: imponibile * (aliquotaRegionale + aliquotaComunale)
+  };
+};
+
+const validaImporto = (valore, nome, max = 10000000) => {
+  const num = parseFloat(valore);
+  if (valore === '' || valore === null || valore === undefined) return { valido: true, valore: 0 };
+  if (isNaN(num)) return { valido: false, errore: `${nome}: inserire un numero valido` };
+  if (num < 0) return { valido: false, errore: `${nome}: il valore non può essere negativo` };
+  if (num > max) return { valido: false, errore: `${nome}: il valore sembra troppo alto` };
+  return { valido: true, valore: num };
+};
+
+const validaMesi = (valore) => {
+  const num = parseInt(valore);
+  if (valore === '' || valore === null || valore === undefined) return { valido: true, valore: 0 };
+  if (isNaN(num)) return { valido: false, errore: 'Inserire un numero intero di mesi' };
+  if (num < 0 || num > 12) return { valido: false, errore: 'I mesi devono essere tra 0 e 12' };
+  return { valido: true, valore: num };
+};
+
+// ============================================
+// COMPONENTE PRINCIPALE
+// ============================================
+
+const CalcolatoreRALProduzione = () => {
+  const [redditiPrecedenti, setRedditiPrecedenti] = useState([
+    { 
+      id: 1, 
+      descrizione: 'Lavoro precedente', 
+      ralAnnua: '',
+      importoPercepito: '', 
+      mesi: '', 
+      irpefTrattenuta: '',
+      contributiTrattenuti: '',
+      tipoContratto: 'indeterminato',
+      usaRAL: false
+    }
+  ]);
+  
+  const [nuovoLavoro, setNuovoLavoro] = useState({
+    ral: '',
+    mesiRimanenti: '',
+    tipoContratto: 'indeterminato'
+  });
+  
+  const [impostazioni, setImpostazioni] = useState({
+    aliquotaRegionale: 1.73,
+    aliquotaComunale: 0.8,
+    includiContributiINPS: true,
+    mostraDettagliAvanzati: false
+  });
+  
+  const [errori, setErrori] = useState([]);
+  const [salvataggioStato, setSalvataggioStato] = useState('');
+  const [tabAttiva, setTabAttiva] = useState('calcolo');
+
+  useEffect(() => {
+    try {
+      const datiSalvati = localStorage.getItem('calcolatoreRAL_dati');
+      if (datiSalvati) {
+        const parsed = JSON.parse(datiSalvati);
+        if (parsed.redditiPrecedenti) setRedditiPrecedenti(parsed.redditiPrecedenti);
+        if (parsed.nuovoLavoro) setNuovoLavoro(parsed.nuovoLavoro);
+        if (parsed.impostazioni) setImpostazioni(prev => ({ ...prev, ...parsed.impostazioni }));
+      }
+    } catch (e) {
+      console.error('Errore caricamento dati:', e);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timeoutId = setTimeout(() => {
+      try {
+        localStorage.setItem('calcolatoreRAL_dati', JSON.stringify({
+          redditiPrecedenti,
+          nuovoLavoro,
+          impostazioni,
+          ultimoSalvataggio: new Date().toISOString()
+        }));
+        setSalvataggioStato('Salvato');
+        setTimeout(() => setSalvataggioStato(''), 2000);
+      } catch (e) {
+        console.error('Errore salvataggio:', e);
+      }
+    }, 1000);
+    
+    return () => clearTimeout(timeoutId);
+  }, [redditiPrecedenti, nuovoLavoro, impostazioni]);
+
+  const aggiungiReddito = useCallback(() => {
+    const nuovoId = Math.max(...redditiPrecedenti.map(r => r.id), 0) + 1;
+    setRedditiPrecedenti(prev => [
+      ...prev,
+      { 
+        id: nuovoId, 
+        descrizione: `Lavoro ${nuovoId}`, 
+        ralAnnua: '',
+        importoPercepito: '', 
+        mesi: '', 
+        irpefTrattenuta: '',
+        contributiTrattenuti: '',
+        tipoContratto: 'indeterminato',
+        usaRAL: false
+      }
+    ]);
+  }, [redditiPrecedenti]);
+
+  const rimuoviReddito = useCallback((id) => {
+    setRedditiPrecedenti(prev => prev.filter(r => r.id !== id));
+  }, []);
+
+  const aggiornaReddito = useCallback((id, campo, valore) => {
+    setRedditiPrecedenti(prev => prev.map(r =>
+      r.id === id ? { ...r, [campo]: valore } : r
+    ));
+  }, []);
+
+  const resetDati = useCallback(() => {
+    if (window.confirm('Sei sicuro di voler cancellare tutti i dati inseriti?')) {
+      setRedditiPrecedenti([{ 
+        id: 1, 
+        descrizione: 'Lavoro precedente', 
+        ralAnnua: '',
+        importoPercepito: '', 
+        mesi: '', 
+        irpefTrattenuta: '',
+        contributiTrattenuti: '',
+        tipoContratto: 'indeterminato',
+        usaRAL: false
+      }]);
+      setNuovoLavoro({ ral: '', mesiRimanenti: '', tipoContratto: 'indeterminato' });
+      localStorage.removeItem('calcolatoreRAL_dati');
+    }
+  }, []);
+
+  const risultati = useMemo(() => {
+    const nuoviErrori = [];
+    
+    let totaleRedditiPrecedenti = 0;
+    let totaleIrpefTrattenuta = 0;
+    let mesiLavoratiPrecedenti = 0;
+    
+    for (const reddito of redditiPrecedenti) {
+      const validazioneImporto = reddito.usaRAL 
+        ? validaImporto(reddito.ralAnnua, `CUD #${reddito.id} - RAL`)
+        : validaImporto(reddito.importoPercepito, `CUD #${reddito.id} - Importo`);
+      const validazioneMesi = validaMesi(reddito.mesi);
+      const validazioneIrpef = validaImporto(reddito.irpefTrattenuta, `CUD #${reddito.id} - IRPEF`);
+      
+      if (!validazioneImporto.valido) nuoviErrori.push(validazioneImporto.errore);
+      if (!validazioneMesi.valido) nuoviErrori.push(validazioneMesi.errore);
+      if (!validazioneIrpef.valido) nuoviErrori.push(validazioneIrpef.errore);
+      
+      if (reddito.usaRAL && validazioneImporto.valido && validazioneMesi.valido) {
+        const ralAnnua = validazioneImporto.valore;
+        const mesi = validazioneMesi.valore;
+        totaleRedditiPrecedenti += (ralAnnua / 12) * mesi;
+      } else {
+        totaleRedditiPrecedenti += validazioneImporto.valore;
+      }
+      
+      totaleIrpefTrattenuta += validazioneIrpef.valore;
+      mesiLavoratiPrecedenti += validazioneMesi.valore;
+    }
+    
+    const validazioneRAL = validaImporto(nuovoLavoro.ral, 'Nuova RAL');
+    const validazioneMesiNuovi = validaMesi(nuovoLavoro.mesiRimanenti);
+    
+    if (!validazioneRAL.valido) nuoviErrori.push(validazioneRAL.errore);
+    if (!validazioneMesiNuovi.valido) nuoviErrori.push(validazioneMesiNuovi.errore);
+    
+    const mesiTotali = mesiLavoratiPrecedenti + validazioneMesiNuovi.valore;
+    if (mesiTotali > 12) {
+      nuoviErrori.push('Attenzione: i mesi totali lavorati superano 12. Verifica i dati inseriti.');
+    }
+    
+    setErrori(nuoviErrori);
+    
+    if (nuoviErrori.some(e => !e.startsWith('Attenzione'))) {
+      return null;
+    }
+    
+    const ralNuova = validazioneRAL.valore;
+    const mesiNuovi = validazioneMesiNuovi.valore;
+    const redditoNuovoLavoro = (ralNuova / 12) * mesiNuovi;
+    
+    const redditoLordoComplessivo = totaleRedditiPrecedenti + redditoNuovoLavoro;
+    
+    if (redditoLordoComplessivo === 0) return null;
+    
+    const contributiINPSComplessivi = impostazioni.includiContributiINPS 
+      ? calcolaContributiINPS(redditoLordoComplessivo)
+      : 0;
+    
+    const imponibileFiscale = redditoLordoComplessivo - contributiINPSComplessivi;
+    const giorniTotali = Math.min(mesiTotali * 30, 365);
+    
+    const irpefLordaResult = calcolaIRPEFLorda(imponibileFiscale);
+    
+    const detrazioneComplessiva = calcolaDetrazioneLavoroDipendente(
+      imponibileFiscale, 
+      giorniTotali,
+      nuovoLavoro.tipoContratto
+    );
+    
+    const irpefNettaComplessiva = Math.max(0, irpefLordaResult.totale - detrazioneComplessiva);
+    const bonusFiscale = calcolaBonusFiscale2025(imponibileFiscale);
+    
+    const addizionali = calcolaAddizionali(
+      imponibileFiscale,
+      impostazioni.aliquotaRegionale / 100,
+      impostazioni.aliquotaComunale / 100
+    );
+    
+    const imponibileNuovoDatore = impostazioni.includiContributiINPS
+      ? redditoNuovoLavoro - calcolaContributiINPS(redditoNuovoLavoro)
+      : redditoNuovoLavoro;
+    const irpefLordaNuovoDatore = calcolaIRPEFLorda(imponibileNuovoDatore);
+    const detrazioneNuovoDatore = calcolaDetrazioneLavoroDipendente(
+      imponibileNuovoDatore, 
+      mesiNuovi * 30,
+      nuovoLavoro.tipoContratto
+    );
+    const irpefTrattenutaNuovoDatore = Math.max(0, irpefLordaNuovoDatore.totale - detrazioneNuovoDatore);
+    
+    const totaleIrpefTrattenutaFinale = totaleIrpefTrattenuta + irpefTrattenutaNuovoDatore;
+    const conguaglioIRPEF = irpefNettaComplessiva - totaleIrpefTrattenutaFinale;
+    const conguaglioTotale = conguaglioIRPEF + addizionali.totale;
+    
+    const nettoEffettivoAnnuo = redditoLordoComplessivo 
+      - contributiINPSComplessivi 
+      - irpefNettaComplessiva 
+      - addizionali.totale 
+      + bonusFiscale;
+    
+    let aliquotaMarginale = 23;
+    if (imponibileFiscale > 50000) aliquotaMarginale = 43;
+    else if (imponibileFiscale > 28000) aliquotaMarginale = 35;
+    
+    const aliquotaMediaEffettiva = imponibileFiscale > 0 
+      ? (irpefNettaComplessiva / imponibileFiscale) * 100 
+      : 0;
+    
+    const mesiRimanentiPerAccantonamento = mesiNuovi > 0 ? mesiNuovi : 1;
+    const accantonamentoMensile = conguaglioTotale > 0 
+      ? conguaglioTotale / mesiRimanentiPerAccantonamento 
+      : 0;
+
+    return {
+      totaleRedditiPrecedenti,
+      redditoNuovoLavoro,
+      mesiLavoratiPrecedenti,
+      mesiNuovi,
+      giorniTotali,
+      redditoLordoComplessivo,
+      contributiINPSComplessivi,
+      imponibileFiscale,
+      irpefLordaComplessiva: irpefLordaResult.totale,
+      dettaglioScaglioni: irpefLordaResult.dettaglio,
+      detrazioneComplessiva,
+      irpefNettaComplessiva,
+      totaleIrpefTrattenuta,
+      irpefTrattenutaNuovoDatore,
+      totaleIrpefTrattenutaFinale,
+      bonusFiscale,
+      addizionali,
+      conguaglioIRPEF,
+      conguaglioTotale,
+      nettoEffettivoAnnuo,
+      nettoMensile: nettoEffettivoAnnuo / 12,
+      aliquotaMarginale,
+      aliquotaMediaEffettiva,
+      accantonamentoMensile
+    };
+  }, [redditiPrecedenti, nuovoLavoro, impostazioni]);
+
+  const formatCurrency = (value) => {
+    return new Intl.NumberFormat('it-IT', {
+      style: 'currency',
+      currency: 'EUR',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    }).format(value || 0);
+  };
+
+  const generaReport = useCallback(() => {
+    if (!risultati) return '';
+    const dataOggi = new Date().toLocaleDateString('it-IT');
+    return `REPORT CALCOLO RAL - ${dataOggi}\n\nReddito Complessivo: ${formatCurrency(risultati.redditoLordoComplessivo)}\nIRPEF Netta: ${formatCurrency(risultati.irpefNettaComplessiva)}\nConguaglio: ${formatCurrency(risultati.conguaglioTotale)}\nNetto Annuo: ${formatCurrency(risultati.nettoEffettivoAnnuo)}`;
+  }, [risultati]);
+
+  const esportaReport = useCallback(() => {
+    const report = generaReport();
+    const blob = new Blob([report], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `report-ral-${new Date().toISOString().split('T')[0]}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [generaReport]);
+
+  const styles = {
+    container: {
+      maxWidth: '1100px',
+      margin: '0 auto',
+      padding: '24px',
+      fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif"
+    },
+    card: {
+      background: 'rgba(30, 41, 59, 0.6)',
+      backdropFilter: 'blur(20px)',
+      border: '1px solid rgba(148, 163, 184, 0.1)',
+      borderRadius: '16px',
+      padding: '24px',
+      marginBottom: '20px'
+    },
+    cardHeader: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: '12px',
+      marginBottom: '20px',
+      paddingBottom: '16px',
+      borderBottom: '1px solid rgba(148, 163, 184, 0.1)'
+    },
+    cardIcon: {
+      width: '40px',
+      height: '40px',
+      borderRadius: '10px',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      fontSize: '20px'
+    },
+    cardTitle: {
+      fontSize: '17px',
+      fontWeight: '600',
+      color: '#f1f5f9'
+    },
+    inputGroup: {
+      marginBottom: '16px'
+    },
+    inputLabel: {
+      display: 'block',
+      fontSize: '12px',
+      fontWeight: '600',
+      color: '#94a3b8',
+      marginBottom: '6px',
+      textTransform: 'uppercase',
+      letterSpacing: '0.5px'
+    },
+    inputField: {
+      width: '100%',
+      padding: '12px 16px',
+      background: 'rgba(15, 23, 42, 0.8)',
+      border: '1px solid rgba(148, 163, 184, 0.15)',
+      borderRadius: '10px',
+      color: '#e2e8f0',
+      fontSize: '15px',
+      fontFamily: "'JetBrains Mono', monospace",
+      outline: 'none'
+    },
+    selectField: {
+      width: '100%',
+      padding: '12px 16px',
+      background: 'rgba(15, 23, 42, 0.8)',
+      border: '1px solid rgba(148, 163, 184, 0.15)',
+      borderRadius: '10px',
+      color: '#e2e8f0',
+      fontSize: '14px',
+      cursor: 'pointer',
+      outline: 'none'
+    },
+    btn: {
+      padding: '12px 20px',
+      borderRadius: '10px',
+      fontWeight: '600',
+      fontSize: '14px',
+      cursor: 'pointer',
+      border: 'none',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '8px'
+    },
+    btnPrimary: {
+      background: 'linear-gradient(135deg, #3b82f6 0%, #2563eb 100%)',
+      color: 'white'
+    },
+    btnSecondary: {
+      background: 'rgba(148, 163, 184, 0.1)',
+      color: '#94a3b8',
+      border: '1px solid rgba(148, 163, 184, 0.2)'
+    },
+    btnDanger: {
+      background: 'rgba(239, 68, 68, 0.1)',
+      color: '#f87171',
+      border: '1px solid rgba(239, 68, 68, 0.2)',
+      padding: '8px 14px',
+      fontSize: '13px'
+    },
+    btnSuccess: {
+      background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)',
+      color: 'white'
+    },
+    resultBox: {
+      background: 'rgba(15, 23, 42, 0.6)',
+      border: '1px solid rgba(148, 163, 184, 0.1)',
+      borderRadius: '12px',
+      padding: '16px',
+      marginBottom: '12px'
+    },
+    resultLabel: {
+      fontSize: '12px',
+      color: '#64748b',
+      marginBottom: '4px',
+      textTransform: 'uppercase',
+      letterSpacing: '0.3px'
+    },
+    resultValue: {
+      fontFamily: "'JetBrains Mono', monospace",
+      fontSize: '22px',
+      fontWeight: '600',
+      color: '#f1f5f9'
+    },
+    grid2: {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+      gap: '16px'
+    },
+    grid3: {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+      gap: '12px'
+    },
+    badge: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '6px 12px',
+      borderRadius: '20px',
+      fontSize: '12px',
+      fontWeight: '500'
+    },
+    badgeInfo: {
+      background: 'rgba(59, 130, 246, 0.15)',
+      color: '#60a5fa'
+    },
+    badgeWarning: {
+      background: 'rgba(245, 158, 11, 0.15)',
+      color: '#fbbf24'
+    },
+    tabs: {
+      display: 'flex',
+      gap: '4px',
+      background: 'rgba(15, 23, 42, 0.6)',
+      padding: '4px',
+      borderRadius: '12px',
+      marginBottom: '24px'
+    },
+    tab: {
+      flex: 1,
+      padding: '12px 20px',
+      border: 'none',
+      background: 'transparent',
+      color: '#64748b',
+      fontSize: '14px',
+      fontWeight: '500',
+      cursor: 'pointer',
+      borderRadius: '8px'
+    },
+    tabActive: {
+      background: 'rgba(59, 130, 246, 0.2)',
+      color: '#60a5fa'
+    },
+    cudCard: {
+      background: 'rgba(15, 23, 42, 0.5)',
+      border: '1px solid rgba(148, 163, 184, 0.1)',
+      borderRadius: '14px',
+      padding: '20px',
+      marginBottom: '16px'
+    },
+    errorBox: {
+      background: 'rgba(239, 68, 68, 0.1)',
+      border: '1px solid rgba(239, 68, 68, 0.3)',
+      borderRadius: '10px',
+      padding: '12px 16px',
+      marginBottom: '16px',
+      color: '#fca5a5',
+      fontSize: '13px'
+    },
+    warningBox: {
+      background: 'rgba(245, 158, 11, 0.1)',
+      border: '1px solid rgba(245, 158, 11, 0.3)',
+      borderRadius: '12px',
+      padding: '20px',
+      marginTop: '20px'
+    },
+    divider: {
+      height: '1px',
+      background: 'linear-gradient(90deg, transparent, rgba(148, 163, 184, 0.2), transparent)',
+      margin: '20px 0'
+    },
+    toggle: {
+      width: '44px',
+      height: '24px',
+      borderRadius: '12px',
+      position: 'relative',
+      cursor: 'pointer',
+      transition: 'background 0.2s'
+    }
+  };
+
+  return (
+    <div style={styles.container}>
+      {/* Header */}
+      <header style={{ textAlign: 'center', padding: '32px 0 24px' }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '16px', marginBottom: '12px' }}>
+          <div style={{
+            width: '56px',
+            height: '56px',
+            background: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)',
+            borderRadius: '16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: '28px',
+            boxShadow: '0 8px 24px rgba(59, 130, 246, 0.3)'
+          }}>
+            💰
+          </div>
+          <div style={{ textAlign: 'left' }}>
+            <h1 style={{ fontSize: '28px', fontWeight: '700', color: '#f1f5f9', marginBottom: '4px' }}>
+              Calcolatore RAL
+            </h1>
+            <p style={{ color: '#64748b', fontSize: '14px' }}>
+              Conguaglio IRPEF con più CUD • Anno 2025
+            </p>
+          </div>
+        </div>
+        
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '12px', marginTop: '20px', flexWrap: 'wrap' }}>
+          <span style={{ ...styles.badge, ...styles.badgeInfo }}>📊 Scaglioni IRPEF 2025</span>
+          <span style={{ ...styles.badge, background: 'rgba(34, 197, 94, 0.15)', color: '#4ade80' }}>✓ Bonus Fiscale incluso</span>
+          {salvataggioStato && <span style={{ fontSize: '12px', color: '#4ade80' }}>✓ {salvataggioStato}</span>}
+        </div>
+      </header>
+
+      {/* Tabs */}
+      <div style={styles.tabs}>
+        <button 
+          style={{ ...styles.tab, ...(tabAttiva === 'calcolo' ? styles.tabActive : {}) }}
+          onClick={() => setTabAttiva('calcolo')}
+        >
+          📝 Calcolo
+        </button>
+        <button 
+          style={{ ...styles.tab, ...(tabAttiva === 'risultati' ? styles.tabActive : {}) }}
+          onClick={() => setTabAttiva('risultati')}
+        >
+          📈 Risultati
+        </button>
+        <button 
+          style={{ ...styles.tab, ...(tabAttiva === 'impostazioni' ? styles.tabActive : {}) }}
+          onClick={() => setTabAttiva('impostazioni')}
+        >
+          ⚙️ Impostazioni
+        </button>
+      </div>
+
+      {/* Errori */}
+      {errori.length > 0 && (
+        <div style={styles.errorBox}>
+          <strong>⚠️ Attenzione:</strong>
+          <ul style={{ margin: '8px 0 0 20px', padding: 0 }}>
+            {errori.map((e, i) => <li key={i}>{e}</li>)}
+          </ul>
+        </div>
+      )}
+
+      {/* Tab Calcolo */}
+      {tabAttiva === 'calcolo' && (
+        <div>
+          {/* Info Scaglioni */}
+          <div style={styles.card}>
+            <div style={styles.cardHeader}>
+              <div style={{ ...styles.cardIcon, background: 'rgba(59, 130, 246, 0.2)' }}>📊</div>
+              <span style={styles.cardTitle}>Scaglioni IRPEF 2025</span>
+            </div>
+            <div style={styles.grid3}>
+              {[
+                { range: 'Fino a €28.000', rate: '23%', color: '#22c55e' },
+                { range: '€28.001 - €50.000', rate: '35%', color: '#f59e0b' },
+                { range: 'Oltre €50.000', rate: '43%', color: '#ef4444' }
+              ].map((s, i) => (
+                <div key={i} style={{
+                  background: 'rgba(15, 23, 42, 0.5)',
+                  borderRadius: '10px',
+                  padding: '14px',
+                  borderLeft: `3px solid ${s.color}`,
+                  textAlign: 'center'
+                }}>
+                  <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '4px' }}>{s.range}</div>
+                  <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '22px', fontWeight: '600', color: s.color }}>
+                    {s.rate}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Redditi Precedenti */}
+          <div style={styles.card}>
+            <div style={{ ...styles.cardHeader, justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div style={{ ...styles.cardIcon, background: 'rgba(245, 158, 11, 0.2)' }}>📋</div>
+                <span style={styles.cardTitle}>Redditi già percepiti nell'anno</span>
+              </div>
+              <button style={{ ...styles.btn, ...styles.btnSecondary }} onClick={aggiungiReddito}>
+                + Aggiungi CUD
+              </button>
+            </div>
+
+            {redditiPrecedenti.map((reddito, index) => (
+              <div key={reddito.id} style={styles.cudCard}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                  <span style={{ ...styles.badge, ...styles.badgeWarning }}>CUD #{index + 1}</span>
+                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#94a3b8', cursor: 'pointer' }}>
+                      <span>Usa RAL annua</span>
+                      <div 
+                        style={{ 
+                          ...styles.toggle, 
+                          background: reddito.usaRAL ? 'rgba(59, 130, 246, 0.5)' : 'rgba(100, 116, 139, 0.3)'
+                        }}
+                        onClick={() => aggiornaReddito(reddito.id, 'usaRAL', !reddito.usaRAL)}
+                      >
+                        <div style={{
+                          position: 'absolute',
+                          width: '18px',
+                          height: '18px',
+                          background: 'white',
+                          borderRadius: '50%',
+                          top: '3px',
+                          left: reddito.usaRAL ? '23px' : '3px',
+                          transition: 'left 0.2s'
+                        }} />
+                      </div>
+                    </label>
+                    {redditiPrecedenti.length > 1 && (
+                      <button style={{ ...styles.btn, ...styles.btnDanger }} onClick={() => rimuoviReddito(reddito.id)}>
+                        ✕ Rimuovi
+                      </button>
+                    )}
+                  </div>
+                </div>
+                
+                <div style={{ ...styles.grid2, marginBottom: '12px' }}>
+                  {reddito.usaRAL ? (
+                    <div style={styles.inputGroup}>
+                      <label style={styles.inputLabel}>RAL Annua Lorda (€)</label>
+                      <input
+                        type="number"
+                        style={styles.inputField}
+                        placeholder="Es: 30000"
+                        value={reddito.ralAnnua}
+                        onChange={(e) => aggiornaReddito(reddito.id, 'ralAnnua', e.target.value)}
+                      />
+                    </div>
+                  ) : (
+                    <div style={styles.inputGroup}>
+                      <label style={styles.inputLabel}>Reddito Lordo Percepito (€)</label>
+                      <input
+                        type="number"
+                        style={styles.inputField}
+                        placeholder="Es: 15000"
+                        value={reddito.importoPercepito}
+                        onChange={(e) => aggiornaReddito(reddito.id, 'importoPercepito', e.target.value)}
+                      />
+                    </div>
+                  )}
+                  <div style={styles.inputGroup}>
+                    <label style={styles.inputLabel}>Mesi Lavorati</label>
+                    <input
+                      type="number"
+                      style={styles.inputField}
+                      placeholder="Es: 6"
+                      min="0"
+                      max="12"
+                      value={reddito.mesi}
+                      onChange={(e) => aggiornaReddito(reddito.id, 'mesi', e.target.value)}
+                    />
+                  </div>
+                </div>
+                
+                <div style={styles.grid2}>
+                  <div style={styles.inputGroup}>
+                    <label style={styles.inputLabel}>IRPEF Trattenuta (€)</label>
+                    <input
+                      type="number"
+                      style={styles.inputField}
+                      placeholder="Da CU, punto 21"
+                      value={reddito.irpefTrattenuta}
+                      onChange={(e) => aggiornaReddito(reddito.id, 'irpefTrattenuta', e.target.value)}
+                    />
+                  </div>
+                  <div style={styles.inputGroup}>
+                    <label style={styles.inputLabel}>Tipo Contratto</label>
+                    <select
+                      style={styles.selectField}
+                      value={reddito.tipoContratto}
+                      onChange={(e) => aggiornaReddito(reddito.id, 'tipoContratto', e.target.value)}
+                    >
+                      <option value="indeterminato">Tempo Indeterminato</option>
+                      <option value="determinato">Tempo Determinato</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Nuovo Lavoro */}
+          <div style={styles.card}>
+            <div style={styles.cardHeader}>
+              <div style={{ ...styles.cardIcon, background: 'rgba(34, 197, 94, 0.2)' }}>🆕</div>
+              <span style={styles.cardTitle}>Nuova proposta di lavoro</span>
+            </div>
+            
+            <div style={{ ...styles.grid2, marginBottom: '12px' }}>
+              <div style={styles.inputGroup}>
+                <label style={styles.inputLabel}>RAL Proposta (Annua Lorda) €</label>
+                <input
+                  type="number"
+                  style={styles.inputField}
+                  placeholder="Es: 35000"
+                  value={nuovoLavoro.ral}
+                  onChange={(e) => setNuovoLavoro(prev => ({ ...prev, ral: e.target.value }))}
+                />
+              </div>
+              <div style={styles.inputGroup}>
+                <label style={styles.inputLabel}>Mesi rimanenti nell'anno</label>
+                <input
+                  type="number"
+                  style={styles.inputField}
+                  placeholder="Es: 6"
+                  min="0"
+                  max="12"
+                  value={nuovoLavoro.mesiRimanenti}
+                  onChange={(e) => setNuovoLavoro(prev => ({ ...prev, mesiRimanenti: e.target.value }))}
+                />
+              </div>
+            </div>
+            
+            <div style={{ ...styles.inputGroup, maxWidth: '300px' }}>
+              <label style={styles.inputLabel}>Tipo Contratto</label>
+              <select
+                style={styles.selectField}
+                value={nuovoLavoro.tipoContratto}
+                onChange={(e) => setNuovoLavoro(prev => ({ ...prev, tipoContratto: e.target.value }))}
+              >
+                <option value="indeterminato">Tempo Indeterminato</option>
+                <option value="determinato">Tempo Determinato</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Azioni */}
+          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', marginTop: '24px' }}>
+            <button style={{ ...styles.btn, ...styles.btnPrimary }} onClick={() => setTabAttiva('risultati')}>
+              📈 Vedi Risultati
+            </button>
+            <button style={{ ...styles.btn, ...styles.btnSecondary }} onClick={resetDati}>
+              🗑️ Reset Dati
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tab Risultati */}
+      {tabAttiva === 'risultati' && (
+        <div>
+          {risultati ? (
+            <>
+              {/* Riepilogo Principale */}
+              <div style={styles.card}>
+                <div style={styles.cardHeader}>
+                  <div style={{ ...styles.cardIcon, background: 'rgba(59, 130, 246, 0.2)' }}>📊</div>
+                  <span style={styles.cardTitle}>Riepilogo Redditi</span>
+                </div>
+                
+                <div style={{ ...styles.grid2, marginBottom: '16px' }}>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Redditi precedenti ({risultati.mesiLavoratiPrecedenti} mesi)</div>
+                    <div style={styles.resultValue}>{formatCurrency(risultati.totaleRedditiPrecedenti)}</div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Nuovo lavoro ({risultati.mesiNuovi} mesi)</div>
+                    <div style={styles.resultValue}>{formatCurrency(risultati.redditoNuovoLavoro)}</div>
+                  </div>
+                </div>
+                
+                <div style={{ 
+                  ...styles.resultBox, 
+                  background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(37, 99, 235, 0.05) 100%)',
+                  borderColor: 'rgba(59, 130, 246, 0.3)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div style={styles.resultLabel}>Reddito Lordo Complessivo Annuo</div>
+                      <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>
+                        Giorni lavorati: {risultati.giorniTotali} • Aliquota marginale: {risultati.aliquotaMarginale}%
+                      </div>
+                    </div>
+                    <div style={{ ...styles.resultValue, fontSize: '28px', color: '#60a5fa' }}>
+                      {formatCurrency(risultati.redditoLordoComplessivo)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Dettaglio Imposte */}
+              <div style={styles.card}>
+                <div style={styles.cardHeader}>
+                  <div style={{ ...styles.cardIcon, background: 'rgba(239, 68, 68, 0.2)' }}>🧮</div>
+                  <span style={styles.cardTitle}>Calcolo Imposte</span>
+                </div>
+
+                <div style={styles.grid2}>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>IRPEF Lorda</div>
+                    <div style={{ ...styles.resultValue, color: '#f87171' }}>{formatCurrency(risultati.irpefLordaComplessiva)}</div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Detrazioni Lavoro Dip.</div>
+                    <div style={{ ...styles.resultValue, color: '#4ade80' }}>- {formatCurrency(risultati.detrazioneComplessiva)}</div>
+                  </div>
+                </div>
+                
+                <div style={{ ...styles.resultBox, marginTop: '12px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div style={styles.resultLabel}>IRPEF Netta Dovuta</div>
+                      <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                        Aliquota media effettiva: {risultati.aliquotaMediaEffettiva.toFixed(1)}%
+                      </div>
+                    </div>
+                    <div style={{ ...styles.resultValue, fontSize: '28px', color: '#f87171' }}>
+                      {formatCurrency(risultati.irpefNettaComplessiva)}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={styles.divider} />
+
+                <div style={styles.grid3}>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Add. Regionale</div>
+                    <div style={{ ...styles.resultValue, fontSize: '16px', color: '#f59e0b' }}>
+                      {formatCurrency(risultati.addizionali.regionale)}
+                    </div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Add. Comunale</div>
+                    <div style={{ ...styles.resultValue, fontSize: '16px', color: '#f59e0b' }}>
+                      {formatCurrency(risultati.addizionali.comunale)}
+                    </div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Bonus Fiscale 2025</div>
+                    <div style={{ ...styles.resultValue, fontSize: '16px', color: '#4ade80' }}>
+                      + {formatCurrency(risultati.bonusFiscale)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Trattenute */}
+              <div style={styles.card}>
+                <div style={styles.cardHeader}>
+                  <div style={{ ...styles.cardIcon, background: 'rgba(148, 163, 184, 0.2)' }}>📑</div>
+                  <span style={styles.cardTitle}>IRPEF già Trattenuta</span>
+                </div>
+                
+                <div style={styles.grid2}>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Da CUD precedenti</div>
+                    <div style={{ ...styles.resultValue, fontSize: '18px' }}>
+                      {formatCurrency(risultati.totaleIrpefTrattenuta)}
+                    </div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>Stimata nuovo datore</div>
+                    <div style={{ ...styles.resultValue, fontSize: '18px' }}>
+                      {formatCurrency(risultati.irpefTrattenutaNuovoDatore)}
+                    </div>
+                  </div>
+                </div>
+                
+                <div style={{ ...styles.resultBox, marginTop: '12px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={styles.resultLabel}>Totale IRPEF Trattenuta</div>
+                    <div style={{ ...styles.resultValue, fontSize: '20px' }}>
+                      {formatCurrency(risultati.totaleIrpefTrattenutaFinale)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Risultato Finale */}
+              <div style={styles.card}>
+                <div style={styles.cardHeader}>
+                  <div style={{ 
+                    ...styles.cardIcon, 
+                    background: risultati.conguaglioTotale > 0 
+                      ? 'rgba(239, 68, 68, 0.2)' 
+                      : 'rgba(34, 197, 94, 0.2)' 
+                  }}>
+                    {risultati.conguaglioTotale > 0 ? '⚠️' : '✅'}
+                  </div>
+                  <span style={styles.cardTitle}>Risultato Finale</span>
+                </div>
+
+                <div style={{ 
+                  ...styles.resultBox, 
+                  background: risultati.conguaglioTotale > 0 
+                    ? 'linear-gradient(135deg, rgba(239, 68, 68, 0.1) 0%, rgba(220, 38, 38, 0.05) 100%)'
+                    : 'linear-gradient(135deg, rgba(34, 197, 94, 0.1) 0%, rgba(22, 163, 74, 0.05) 100%)',
+                  borderColor: risultati.conguaglioTotale > 0 
+                    ? 'rgba(239, 68, 68, 0.3)' 
+                    : 'rgba(34, 197, 94, 0.3)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div style={styles.resultLabel}>
+                        Conguaglio {risultati.conguaglioTotale > 0 ? 'a DEBITO' : 'a CREDITO'}
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
+                        Importo stimato da {risultati.conguaglioTotale > 0 ? 'versare' : 'recuperare'} con il 730
+                      </div>
+                    </div>
+                    <div style={{ 
+                      ...styles.resultValue, 
+                      fontSize: '28px',
+                      color: risultati.conguaglioTotale > 0 ? '#f87171' : '#4ade80'
+                    }}>
+                      {risultati.conguaglioTotale > 0 ? '' : '+'}{formatCurrency(Math.abs(risultati.conguaglioTotale))}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={styles.divider} />
+
+                <div style={styles.grid2}>
+                  <div style={{ 
+                    ...styles.resultBox, 
+                    background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(37, 99, 235, 0.05) 100%)',
+                    borderColor: 'rgba(59, 130, 246, 0.3)'
+                  }}>
+                    <div style={styles.resultLabel}>💵 Netto Effettivo Annuo</div>
+                    <div style={{ ...styles.resultValue, fontSize: '28px', color: '#4ade80' }}>
+                      {formatCurrency(risultati.nettoEffettivoAnnuo)}
+                    </div>
+                  </div>
+                  <div style={styles.resultBox}>
+                    <div style={styles.resultLabel}>📅 Netto Medio Mensile</div>
+                    <div style={{ ...styles.resultValue, fontSize: '28px' }}>
+                      {formatCurrency(risultati.nettoMensile)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Suggerimenti */}
+              {risultati.conguaglioTotale > 200 && (
+                <div style={styles.warningBox}>
+                  <div style={{ display: 'flex', gap: '16px' }}>
+                    <span style={{ fontSize: '32px' }}>💡</span>
+                    <div>
+                      <h3 style={{ margin: '0 0 12px', fontSize: '16px', fontWeight: '600', color: '#fbbf24' }}>
+                        Come evitare sorprese
+                      </h3>
+                      <p style={{ margin: '0 0 12px', color: '#fcd34d', lineHeight: 1.6 }}>
+                        Con un conguaglio stimato di <strong>{formatCurrency(risultati.conguaglioTotale)}</strong>, 
+                        ti suggeriamo:
+                      </p>
+                      <ul style={{ margin: 0, paddingLeft: '20px', color: '#fde68a', lineHeight: 1.8 }}>
+                        <li>
+                          <strong>Accantona mensilmente:</strong> circa {' '}
+                          <span style={{ fontFamily: "'JetBrains Mono', monospace", color: '#fbbf24' }}>
+                            {formatCurrency(risultati.accantonamentoMensile)}
+                          </span>
+                        </li>
+                        <li>
+                          <strong>Chiedi al nuovo datore</strong> di applicare un'aliquota più alta ({risultati.aliquotaMarginale}%)
+                        </li>
+                        <li>
+                          <strong>Presenta il 730</strong> entro settembre per rateizzare
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Export */}
+              <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', marginTop: '24px' }}>
+                <button style={{ ...styles.btn, ...styles.btnSuccess }} onClick={esportaReport}>
+                  📥 Scarica Report
+                </button>
+                <button style={{ ...styles.btn, ...styles.btnSecondary }} onClick={() => window.print()}>
+                  🖨️ Stampa
+                </button>
+              </div>
+            </>
+          ) : (
+            <div style={{ ...styles.card, textAlign: 'center', padding: '60px 24px' }}>
+              <div style={{ fontSize: '48px', marginBottom: '16px' }}>📝</div>
+              <h3 style={{ margin: '0 0 8px', color: '#94a3b8' }}>Nessun dato da elaborare</h3>
+              <p style={{ color: '#64748b', marginBottom: '20px' }}>
+                Inserisci i tuoi redditi nella sezione Calcolo per vedere i risultati
+              </p>
+              <button style={{ ...styles.btn, ...styles.btnPrimary }} onClick={() => setTabAttiva('calcolo')}>
+                Vai al Calcolo
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab Impostazioni */}
+      {tabAttiva === 'impostazioni' && (
+        <div>
+          <div style={styles.card}>
+            <div style={styles.cardHeader}>
+              <div style={{ ...styles.cardIcon, background: 'rgba(148, 163, 184, 0.2)' }}>⚙️</div>
+              <span style={styles.cardTitle}>Impostazioni Calcolo</span>
+            </div>
+            
+            <div style={{ ...styles.grid2, marginBottom: '20px' }}>
+              <div style={styles.inputGroup}>
+                <label style={styles.inputLabel}>Aliquota Addizionale Regionale (%)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  style={styles.inputField}
+                  value={impostazioni.aliquotaRegionale}
+                  onChange={(e) => setImpostazioni(prev => ({ 
+                    ...prev, 
+                    aliquotaRegionale: parseFloat(e.target.value) || 0 
+                  }))}
+                />
+                <small style={{ color: '#64748b', fontSize: '11px', marginTop: '4px', display: 'block' }}>
+                  Media nazionale: 1.73% • Range: 1.23% - 3.33%
+                </small>
+              </div>
+              <div style={styles.inputGroup}>
+                <label style={styles.inputLabel}>Aliquota Addizionale Comunale (%)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  style={styles.inputField}
+                  value={impostazioni.aliquotaComunale}
+                  onChange={(e) => setImpostazioni(prev => ({ 
+                    ...prev, 
+                    aliquotaComunale: parseFloat(e.target.value) || 0 
+                  }))}
+                />
+                <small style={{ color: '#64748b', fontSize: '11px', marginTop: '4px', display: 'block' }}>
+                  Media nazionale: 0.8% • Range: 0% - 0.9%
+                </small>
+              </div>
+            </div>
+            
+            <div style={styles.divider} />
+            
+            <div style={{ marginBottom: '20px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
+                <div 
+                  style={{ 
+                    ...styles.toggle, 
+                    background: impostazioni.includiContributiINPS ? 'rgba(59, 130, 246, 0.5)' : 'rgba(100, 116, 139, 0.3)'
+                  }}
+                  onClick={() => setImpostazioni(prev => ({ 
+                    ...prev, 
+                    includiContributiINPS: !prev.includiContributiINPS 
+                  }))}
+                >
+                  <div style={{
+                    position: 'absolute',
+                    width: '18px',
+                    height: '18px',
+                    background: 'white',
+                    borderRadius: '50%',
+                    top: '3px',
+                    left: impostazioni.includiContributiINPS ? '23px' : '3px',
+                    transition: 'left 0.2s'
+                  }} />
+                </div>
+                <span style={{ color: '#e2e8f0' }}>Includi contributi INPS nel calcolo</span>
+              </label>
+              <small style={{ display: 'block', color: '#64748b', fontSize: '12px', marginTop: '8px', marginLeft: '54px' }}>
+                I contributi INPS (9,19%) riducono l'imponibile fiscale.
+              </small>
+            </div>
+          </div>
+
+          <div style={{ 
+            ...styles.card, 
+            background: 'rgba(239, 68, 68, 0.05)', 
+            borderColor: 'rgba(239, 68, 68, 0.2)' 
+          }}>
+            <div style={{ ...styles.cardHeader, borderColor: 'rgba(239, 68, 68, 0.2)' }}>
+              <div style={{ ...styles.cardIcon, background: 'rgba(239, 68, 68, 0.2)' }}>⚠️</div>
+              <span style={{ ...styles.cardTitle, color: '#fca5a5' }}>Disclaimer</span>
+            </div>
+            <p style={{ color: '#fca5a5', fontSize: '14px', lineHeight: 1.7, margin: 0 }}>
+              Questo calcolatore fornisce <strong>stime indicative</strong> basate sulla normativa fiscale 2025. 
+              I risultati non considerano eventuali detrazioni personali, bonus specifici o situazioni particolari.
+              <br /><br />
+              <strong>Per calcoli definitivi, consulta un commercialista o usa il 730 precompilato.</strong>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Footer */}
+      <footer style={{ 
+        textAlign: 'center', 
+        padding: '32px 0', 
+        color: '#475569', 
+        fontSize: '13px',
+        borderTop: '1px solid rgba(148, 163, 184, 0.1)',
+        marginTop: '40px'
+      }}>
+        <p>Calcolatore RAL v2.0 • Scaglioni IRPEF 2025</p>
+        <p style={{ marginTop: '8px' }}>I dati sono salvati solo nel tuo browser.</p>
+      </footer>
+    </div>
+  );
+};
+
+ReactDOM.createRoot(document.getElementById('root')).render(<CalcolatoreRALProduzione />);
+    </script>
+</body>
+</html>
